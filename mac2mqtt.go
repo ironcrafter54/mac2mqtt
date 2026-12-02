@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1290,7 +1291,16 @@ func (app *Application) listen(client mqtt.Client, msg mqtt.Message) {
 	}
 
 	// Handle shortcut commands
-	if app.handleShortcutCommand(topic, payload) {
+	if app.handleShortcutCommand(client, topic, payload) {
+		return
+	}
+
+	// Handle Focus (Do Not Disturb) commands
+	if app.handleFocusCommand(client, topic, payload) {
+		return
+	}
+
+	if app.handleFocusSwitchCommand(client, topic, payload) {
 		return
 	}
 
@@ -1409,7 +1419,7 @@ func (app *Application) handleDisplayBrightnessCommand(client mqtt.Client, topic
 }
 
 // handleShortcutCommand handles shortcut execution commands
-func (app *Application) handleShortcutCommand(topic, payload string) bool {
+func (app *Application) handleShortcutCommand(client mqtt.Client, topic, payload string) bool {
 	if topic != app.getTopicPrefix()+"/command/runshortcut" {
 		return false
 	}
@@ -1420,6 +1430,12 @@ func (app *Application) handleShortcutCommand(topic, payload string) bool {
 	}
 
 	commandRunShortcut(payload)
+
+	// Home Assistant only publishes when the selected option changes, so a
+	// second pick of the same shortcut would send nothing. Drop the select back
+	// to unknown afterwards (empty payloads are ignored by HA, the literal
+	// "None" resets it) so every pick runs the shortcut again.
+	client.Publish(app.getTopicPrefix()+"/status/run_shortcut", 0, true, "None")
 	return true
 }
 
@@ -2157,6 +2173,68 @@ func (app *Application) setDevice(client mqtt.Client) {
 	}
 	components["idle_time_seconds"] = idleTime
 
+	// Offer the Mac's shortcuts as a dropdown. Home Assistant publishes the
+	// chosen option to command_topic straight away, so picking one runs it via
+	// /command/runshortcut. The list is only known at connect time, so a
+	// shortcut created later shows up after the agent reconnects.
+	if shortcutNames := getShortcutNames(); len(shortcutNames) > 0 {
+		runShortcut := map[string]interface{}{
+			"p":             "select",
+			"name":          "Run Shortcut",
+			"unique_id":     app.hostname + "_run_shortcut",
+			"command_topic": app.getTopicPrefix() + "/command/runshortcut",
+			"state_topic":   app.getTopicPrefix() + "/status/run_shortcut",
+			"options":       shortcutNames,
+			"icon":          "mdi:play-speed",
+		}
+		components["run_shortcut"] = runShortcut
+
+		// Start out unknown so the first pick always publishes.
+		client.Publish(app.getTopicPrefix()+"/status/run_shortcut", 0, true, "None")
+	}
+
+	// Expose the Focus modes configured on this Mac (Do Not Disturb, Work, …)
+	// as a dropdown plus a switch, mirroring Control Center. The list comes from
+	// ~/Library/DoNotDisturb/DB/ModeConfigurations.json, so modes added in System
+	// Settings show up after the agent reconnects.
+	if focusModes := readFocusModes(); len(focusModes) > 0 {
+		// "Off" first, so turning focus off is possible straight from the
+		// dropdown as well as from the switch.
+		focusOptions := make([]string, 0, len(focusModes)+1)
+		focusOptions = append(focusOptions, focusOffOption)
+		for _, mode := range focusModes {
+			focusOptions = append(focusOptions, mode.Name)
+		}
+
+		focusSelect := map[string]interface{}{
+			"p":             "select",
+			"name":          "Focus Mode",
+			"unique_id":     app.hostname + "_focus_mode",
+			"command_topic": app.getTopicPrefix() + "/command/focus",
+			"state_topic":   app.getTopicPrefix() + "/status/focus",
+			"options":       focusOptions,
+			"icon":          "mdi:weather-night",
+		}
+		components["focus_mode"] = focusSelect
+
+		focusSwitch := map[string]interface{}{
+			"p":             "switch",
+			"name":          "Focus",
+			"unique_id":     app.hostname + "_focus",
+			"command_topic": app.getTopicPrefix() + "/command/focus_switch",
+			"state_topic":   app.getTopicPrefix() + "/status/focus_active",
+			"payload_on":    "ON",
+			"payload_off":   "OFF",
+			"state_on":      "ON",
+			"state_off":     "OFF",
+			"icon":          "mdi:moon-waning-crescent",
+		}
+		components["focus"] = focusSwitch
+
+		// Publish the current state so the entities start out correct.
+		app.updateFocusState(client)
+	}
+
 	// Add media control components if Media Control is available
 	if isMediaControlAvailable() {
 		playPause := map[string]interface{}{
@@ -2286,6 +2364,9 @@ func (app *Application) Run() error {
 	batteryTicker := time.NewTicker(UpdateInterval)
 	awakeTicker := time.NewTicker(UpdateInterval)
 	networkCheckTicker := time.NewTicker(30 * time.Second) // Check network every 30 seconds
+	// Focus state is read from a small local file, so polling it often keeps the
+	// Home Assistant entities in sync with changes made in Control Center.
+	focusTicker := time.NewTicker(5 * time.Second)
 	defer volumeTicker.Stop()
 	defer batteryTicker.Stop()
 	defer awakeTicker.Stop()
@@ -2310,6 +2391,7 @@ func (app *Application) Run() error {
 		app.updateUptime(app.client)                     // Initial uptime update
 		app.updateMediaDevices(app.client)               // Initial media devices update
 		app.updatePublicIP(app.client)                   // Initial public IP update
+		app.updateFocusState(app.client)                 // Initial Focus state
 
 		// Start media stream for real-time updates
 		app.startMediaStream(app.client)
@@ -2346,10 +2428,16 @@ func (app *Application) Run() error {
 				log.Println("MQTT client not connected but network is reachable, skipping battery update")
 			}
 
+		case <-focusTicker.C:
+			if app.isClientConnected() {
+				app.updateFocusState(app.client)
+			}
+
 		case <-awakeTicker.C:
 			if app.isClientConnected() {
 				app.updateCaffeinateStatus(app.client)
 				app.updateDisplayBrightness(app.client)
+				app.updateFocusState(app.client)
 			} else if networkReachable {
 				log.Println("MQTT client not connected but network is reachable, skipping status updates")
 			}
@@ -2443,8 +2531,39 @@ func (app *Application) validateBrightnessInput(payload string) (int, error) {
 	return brightness, nil
 }
 
+// getShortcutNames lists the shortcuts on this Mac that could actually be run
+// over MQTT: names outside the allowlist of isValidShortcutName are skipped,
+// since /command/runshortcut would reject them anyway.
+func getShortcutNames() []string {
+	out, err := exec.Command("shortcuts", "list").Output()
+	if err != nil {
+		log.Printf("Could not list shortcuts: %v", err)
+		return nil
+	}
+
+	var names []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(string(out), "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" || seen[name] || isValidShortcutName(name) != nil {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+
+	sort.Strings(names)
+	return names
+}
+
 // validateShortcutInput validates shortcut input
 func (app *Application) validateShortcutInput(payload string) error {
+	return isValidShortcutName(payload)
+}
+
+// isValidShortcutName reports whether a name can be passed to `shortcuts run`
+// over MQTT: alphanumerics, spaces, hyphens and underscores only.
+func isValidShortcutName(payload string) error {
 	if payload == "" {
 		return fmt.Errorf("shortcut name cannot be empty")
 	}

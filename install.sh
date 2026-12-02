@@ -34,6 +34,78 @@ command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
+# A Home Assistant MQTT discovery topic looks like
+#   <discovery_prefix>/device/<node_id>/config
+# and Home Assistant rejects the entire message when the node id contains
+# anything but letters, digits, "-" and "_". macOS hostnames such as
+# "users-MacBook-Pro.local" therefore silently break autodiscovery.
+is_valid_discovery_node_id() {
+    [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]]
+}
+
+# MQTT topic prefixes must not be empty, contain whitespace or wildcards, or
+# have empty levels (no leading/trailing/doubled slashes).
+is_valid_topic_prefix() {
+    local value="$1"
+    [ -n "$value" ] || return 1
+    [[ "$value" == *[[:space:]]* ]] && return 1
+    [[ "$value" == *+* || "$value" == *"#"* ]] && return 1
+    [[ "$value" == /* || "$value" == */ || "$value" == *//* ]] && return 1
+    [[ "$value" == \$* ]] && return 1
+    return 0
+}
+
+# Ask for a hostname, re-prompting until it can be used as a discovery node id.
+prompt_hostname() {
+    local default_value value attempts=0
+    default_value=$(hostname | tr -cd 'A-Za-z0-9_-')
+    [ -n "$default_value" ] || default_value="mac2mqtt"
+
+    while true; do
+        read -p "Computer Hostname [$default_value]: " value || true
+        value=${value:-$default_value}
+
+        if is_valid_discovery_node_id "$value"; then
+            printf '%s' "$value"
+            return 0
+        fi
+
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 5 ]; then
+            print_warning "Too many invalid entries, falling back to '$default_value'" >&2
+            printf '%s' "$default_value"
+            return 0
+        fi
+        print_error "Invalid hostname: '$value'" >&2
+        print_status "Home Assistant only accepts letters, digits, '-' and '_' in discovery topics." >&2
+        print_status "A dot breaks it: '.../device/users-MacBook-Pro.local/config' is rejected." >&2
+    done
+}
+
+# Ask for an MQTT topic prefix, re-prompting until it is legal.
+prompt_topic_prefix() {
+    local label="$1" default_value="$2" value attempts=0
+
+    while true; do
+        read -p "$label [$default_value]: " value || true
+        value=${value:-$default_value}
+
+        if is_valid_topic_prefix "$value"; then
+            printf '%s' "$value"
+            return 0
+        fi
+
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 5 ]; then
+            print_warning "Too many invalid entries, falling back to '$default_value'" >&2
+            printf '%s' "$default_value"
+            return 0
+        fi
+        print_error "Invalid MQTT topic prefix: '$value'" >&2
+        print_status "It must not be empty or contain spaces, '+', '#', or leading/trailing/doubled '/'." >&2
+    done
+}
+
 # Function to get current user
 get_current_user() {
     whoami
@@ -129,11 +201,10 @@ configure_mqtt() {
         mqtt_ssl="false"
     fi
     
-    read -p "Computer Hostname [$(hostname)]: " hostname
-    hostname=${hostname:-$(hostname)}
+    hostname=$(prompt_hostname)
     
-    read -p "MQTT Topic Prefix [iot/MyMac]: " mqtt_topic
-    mqtt_topic=${mqtt_topic:-iot/MyMac}
+    mqtt_topic=$(prompt_topic_prefix "MQTT Topic Prefix" "iot/MyMac")
+    discovery_prefix=$(prompt_topic_prefix "Home Assistant Discovery Prefix" "homeassistant")
     
     # Create configuration file
     cat > mac2mqtt.yaml << EOF
@@ -144,6 +215,7 @@ mqtt_password: $mqtt_password
 mqtt_ssl: $mqtt_ssl
 hostname: $hostname
 mqtt_topic: $mqtt_topic
+discovery_prefix: $discovery_prefix
 EOF
     
     print_success "MQTT configuration saved to mac2mqtt.yaml"
@@ -383,11 +455,10 @@ else
     mqtt_ssl="false"
 fi
 
-read -p "Computer Hostname [$(hostname)]: " hostname
-hostname=${hostname:-$(hostname)}
+hostname=$(prompt_hostname)
 
-read -p "MQTT Topic Prefix [iot/MyMac]: " mqtt_topic
-mqtt_topic=${mqtt_topic:-iot/MyMac}
+mqtt_topic=$(prompt_topic_prefix "MQTT Topic Prefix" "iot/MyMac")
+discovery_prefix=$(prompt_topic_prefix "Home Assistant Discovery Prefix" "homeassistant")
 
 # Update configuration file
 cat > mac2mqtt.yaml << EOF
@@ -398,6 +469,7 @@ mqtt_password: $mqtt_password
 mqtt_ssl: $mqtt_ssl
 hostname: $hostname
 mqtt_topic: $mqtt_topic
+discovery_prefix: $discovery_prefix
 EOF
 
 print_success "Configuration updated"

@@ -83,6 +83,30 @@ Edit `mac2mqtt.yaml` (the sample file is in this repository), make binary execut
     2021/04/12 10:37:29 Connected to MQTT
     2021/04/12 10:37:29 Sending 'true' to topic: mac2mqtt/bessarabov-osx/status/alive
 
+### Configuration file
+
+All settings live in `mac2mqtt.yaml`, next to the binary:
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `mqtt_ip` | — | broker host |
+| `mqtt_port` | — | broker port |
+| `mqtt_user` / `mqtt_password` | — | broker credentials |
+| `mqtt_ssl` | `false` | use TLS |
+| `hostname` | machine hostname | node id for MQTT topics — **letters, digits, `-` and `_` only** |
+| `mqtt_topic` | `iot/MyMac` | topic prefix for state/command topics |
+| `discovery_prefix` | `homeassistant` | Home Assistant discovery prefix |
+| `idle_activity_time` | `10` | seconds of inactivity before the user is reported idle |
+
+Topics are built as `<discovery_prefix>/device/<hostname>/config` for autodiscovery and
+`<mqtt_topic>/<hostname>/...` for everything else.
+
+`hostname` must not contain a dot. macOS defaults to something like
+`users-MacBook-Pro.local`, and Home Assistant silently discards discovery messages
+for topics with dots in the node id (`Received message on illegal discovery topic ...`
+in `home-assistant.log`) — no entities appear, with no obvious error on the Mac side.
+Use a plain name such as `mac2mqtt` instead.
+
 ### Running in the background
 
 You need `mac2mqtt.yaml` and `mac2mqtt` to be placed in the directory `/Users/USERNAME/mac2mqtt/`,

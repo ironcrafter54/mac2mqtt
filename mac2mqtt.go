@@ -507,7 +507,14 @@ func commandAllowSleep() {
 }
 
 func commandRunShortcut(shortcut string) {
-	runCommand("shortcuts", "run", shortcut)
+	out, err := exec.Command("shortcuts", "run", shortcut).CombinedOutput()
+	if err != nil {
+		// Do not log.Fatal here: a mistyped shortcut name must not take the
+		// whole agent (and its telemetry) down with it.
+		log.Printf("Error running shortcut %q: %v (output: %s)", shortcut, err, strings.TrimSpace(string(out)))
+		return
+	}
+	log.Printf("Ran shortcut %q", shortcut)
 }
 
 func commandScreensaver() {
@@ -1359,6 +1366,13 @@ func (app *Application) handleSystemCommand(topic, payload string) bool {
 
 // handleDisplayBrightnessCommand handles display brightness commands
 func (app *Application) handleDisplayBrightnessCommand(client mqtt.Client, topic, payload string) bool {
+	// Only claim messages that are actually display brightness commands.
+	// Without this topic check, an empty display list (no BetterDisplay CLI)
+	// swallowed every later command handler (runshortcut, keepawake, play/pause).
+	if !strings.HasPrefix(topic, app.getTopicPrefix()+"/command/display_") || !strings.HasSuffix(topic, "_brightness") {
+		return false
+	}
+
 	// Check if we have any displays available
 	if len(app.displays) == 0 {
 		log.Printf("Received display brightness command but no displays are available")
@@ -1773,7 +1787,55 @@ func (app *Application) updatePublicIP(client mqtt.Client) {
 	client.Publish(app.getTopicPrefix()+"/status/public_ip", 0, false, publicIP)
 }
 
+// Home Assistant rejects a discovery topic whose node id contains anything
+// but letters, digits, "-" and "_" (a macOS hostname such as
+// "users-MacBook-Pro.local" is a typical offender), and drops the whole
+// message with only a warning in its own log. Checking it here lets us say so
+// in our own log instead of failing silently.
+func isValidDiscoveryNodeID(nodeID string) bool {
+	if nodeID == "" {
+		return false
+	}
+	for _, r := range nodeID {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isValidTopicPrefix rejects topic prefixes MQTT can not handle: empty,
+// containing whitespace or wildcards, with empty levels, or using the
+// broker-reserved "$" namespace.
+func isValidTopicPrefix(prefix string) bool {
+	if prefix == "" {
+		return false
+	}
+	if strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") || strings.Contains(prefix, "//") {
+		return false
+	}
+	if strings.HasPrefix(prefix, "$") {
+		return false
+	}
+	if strings.ContainsAny(prefix, "+# \t\r\n\v\f") {
+		return false
+	}
+	return true
+}
+
 func (app *Application) setDevice(client mqtt.Client) {
+
+	if !isValidTopicPrefix(app.config.DiscoveryPrefix) {
+		log.Printf("WARNING: discovery_prefix %q is not a valid MQTT topic prefix; discovery is disabled. Use something like \"homeassistant\".", app.config.DiscoveryPrefix)
+		return
+	}
+
+	if !isValidDiscoveryNodeID(app.hostname) {
+		log.Printf("WARNING: hostname %q can not be used in a Home Assistant discovery topic, so discovery is disabled. Set \"hostname\" in mac2mqtt.yaml to letters, digits, \"-\" and \"_\" only (e.g. mac2mqtt); dots break it.", app.hostname)
+		return
+	}
 
 	keepawake := map[string]interface{}{
 		"p":             "switch",
